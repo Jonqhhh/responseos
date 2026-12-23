@@ -71,7 +71,7 @@ Deno.serve(async (req) => {
     const token = (req.headers.get('Authorization') || '').replace(/^Bearer\s+/i, '')
     const { data: { user: caller } } = await db.auth.getUser(token)
     if (!caller) return json({ error: 'Not signed in' }, 401)
-    const { data: me } = await db.from('users').select('id, full_name, email, role, is_demo').eq('id', caller.id).single()
+    const { data: me } = await db.from('users').select('id, full_name, email, role, is_demo, org_id').eq('id', caller.id).single()
     const isMgr = ['admin', 'supervisor'].includes(String(me?.role || '').toLowerCase())
       || SUPER_EMAILS.includes(String(caller.email || '').toLowerCase())
     if (!isMgr) return json({ error: 'Not allowed' }, 403)
@@ -84,7 +84,7 @@ Deno.serve(async (req) => {
       .select('*, training_assignment_members(user_id, status)')
       .eq('id', assignment_id).single()
     if (!a) return json({ error: 'Assignment not found' }, 404)
-    if ((a.is_demo === true) !== (me?.is_demo === true)) return json({ error: 'Not allowed' }, 403)
+    if (!a.org_id || a.org_id !== me?.org_id) return json({ error: 'Not allowed' }, 403)
 
     const memberIds: string[] = (a.training_assignment_members || []).map((m: any) => m.user_id)
     const targetIds = Array.isArray(user_ids) && user_ids.length
@@ -93,7 +93,7 @@ Deno.serve(async (req) => {
     const subset = targetIds.length !== memberIds.length
 
     const { data: people } = memberIds.length
-      ? await db.from('users').select('id, full_name, email').in('id', memberIds)
+      ? await db.from('users').select('id, full_name, email').in('id', memberIds).eq('org_id', a.org_id)
       : { data: [] as any[] }
     const targets = (people || []).filter((p: any) => targetIds.includes(p.id))
     const targetNames = targets.map((p: any) => p.full_name || p.email).join(', ')

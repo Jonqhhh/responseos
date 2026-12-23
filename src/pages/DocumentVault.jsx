@@ -1,5 +1,6 @@
 import { useState, useEffect, useRef } from 'react'
 import { supabase } from '../lib/supabase'
+import { uploadFile, fileUrl, openFile, removeFile } from '../lib/files'
 import PageHeader from '../components/PageHeader'
 import Toast from '../components/Toast'
 import {
@@ -13,6 +14,7 @@ const N = { text: '#111827', sub: '#6B7280', muted: '#9CA3AF', border: '#E5E7EB'
 const DANGER = { color: '#B91C1C', bg: '#FEF2F2', border: '#FECACA' }
 
 const SUPER_EMAILS = ['jlane@responseos.net', 'hseals@responseos.net']
+const BUCKET = 'documents'
 
 const CATEGORIES = [
   { id: 'All',           Icon: Folder },
@@ -43,21 +45,24 @@ function formatDate(str) {
   return new Date(str).toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' })
 }
 
+// Returns 'ok' (downloaded), 'opened' (fell back to new tab) or 'denied'
 async function downloadFile(doc) {
+  const url = await fileUrl(BUCKET, doc.file_url)
+  if (!url) return 'denied'
   try {
-    const res = await fetch(doc.file_url)
+    const res = await fetch(url)
     if (!res.ok) throw new Error('fetch failed')
     const blob = await res.blob()
-    const url = URL.createObjectURL(blob)
+    const objUrl = URL.createObjectURL(blob)
     const a = document.createElement('a')
-    a.href = url
+    a.href = objUrl
     a.download = doc.file_name || doc.name || 'document'
     document.body.appendChild(a); a.click(); a.remove()
-    setTimeout(() => URL.revokeObjectURL(url), 1000)
-    return true
+    setTimeout(() => URL.revokeObjectURL(objUrl), 1000)
+    return 'ok'
   } catch {
-    window.open(doc.file_url, '_blank', 'noopener,noreferrer')
-    return false
+    window.open(url, '_blank', 'noopener,noreferrer')
+    return 'opened'
   }
 }
 
@@ -181,6 +186,7 @@ export default function DocumentVault() {
       const { data: profile } = await supabase.from('users').select('is_demo').eq('id', authUser.id).single()
       isDemo = profile?.is_demo === true
     }
+    // Company rules in the database already limit this to your own company
     const { data } = await supabase
       .from('documents')
       .select('*, users(full_name)')
@@ -211,29 +217,30 @@ export default function DocumentVault() {
     if (!form.name || !file) return
     setUploading(true)
 
-    const ext = file.name.split('.').pop()
-    const fileName = `${Date.now()}-${Math.random().toString(36).slice(2)}.${ext}`
-
-    const { error: uploadError } = await supabase.storage
-      .from('documents').upload(fileName, file, { upsert: true })
-
-    if (uploadError) { showToast(uploadError.message, 'error'); setUploading(false); return }
-
-    const { data: { publicUrl } } = supabase.storage.from('documents').getPublicUrl(fileName)
+    // Saves into your company's private folder; we store the path, not a public link
+    let path
+    try {
+      path = await uploadFile(BUCKET, file)
+    } catch (e) {
+      showToast(e.message || 'Upload failed.', 'error'); setUploading(false); return
+    }
 
     const { error } = await supabase.from('documents').insert({
       name: form.name,
       description: form.description,
       category: form.category,
       access_level: form.access_level,
-      file_url: publicUrl,
+      file_url: path,
       file_name: file.name,
       file_size: file.size,
       uploaded_by: user?.id,
       is_demo: user?.is_demo === true
     })
 
-    if (error) { showToast(error.message, 'error'); setUploading(false); return }
+    if (error) {
+      await removeFile(BUCKET, path)   // don't leave an orphan file behind
+      showToast(error.message, 'error'); setUploading(false); return
+    }
 
     setUploading(false)
     closeUpload()
@@ -246,20 +253,27 @@ export default function DocumentVault() {
     setDeleting(doc.id)
     const { error } = await supabase.from('documents').delete().eq('id', doc.id)
     if (error) { setDeleting(null); showToast(error.message, 'error'); return }
+    await removeFile(BUCKET, doc.file_url)   // remove the actual file too
     await loadDocuments()
     setDeleting(null)
     showToast('Document deleted.', 'error')
   }
 
   async function handleDownload(doc) {
-    const ok = await downloadFile(doc)
-    if (ok) showToast('Document downloaded.')
+    const result = await downloadFile(doc)
+    if (result === 'ok') showToast('Document downloaded.')
+    else if (result === 'denied') showToast("Couldn't open this file. You may not have access to it.", 'error')
   }
 
-  const isAdmin = ['admin', 'supervisor'].includes(String(user?.role || '').toLowerCase())
+  const role = String(user?.role || '').toLowerCase()
+  const isAdmin = ['admin', 'supervisor'].includes(role)
     || SUPER_EMAILS.includes(String(user?.email || '').toLowerCase())
 
-  const filtered = documents.filter(d => {
+  // Respect each document's access level
+  const canSee = d => isAdmin || d.access_level === 'all' || (d.access_level === 'auditor' && role === 'auditor')
+  const visibleDocs = documents.filter(canSee)
+
+  const filtered = visibleDocs.filter(d => {
     const matchCat = category === 'All' || d.category === category
     const q = search.toLowerCase()
     const matchSearch = !q || d.name?.toLowerCase().includes(q) || d.description?.toLowerCase().includes(q)
@@ -268,7 +282,7 @@ export default function DocumentVault() {
 
   function menuItems(doc) {
     const items = [
-      { icon: ExternalLink, label: 'Open', fn: () => window.open(doc.file_url, '_blank', 'noopener,noreferrer') },
+      { icon: ExternalLink, label: 'Open', fn: () => openFile(BUCKET, doc.file_url) },
       { icon: Download,     label: 'Download', fn: () => handleDownload(doc) },
     ]
     if (isAdmin) items.push({ icon: Trash2, label: 'Delete', fn: () => handleDelete(doc), danger: true, divider: true })
@@ -303,10 +317,10 @@ export default function DocumentVault() {
       {/* Stats */}
       <div style={{ display: 'grid', gridTemplateColumns: 'repeat(4, 1fr)', gap: 14 }}>
         {[
-          { label: 'Total documents', value: documents.length,                                         Icon: FolderOpen },
-          { label: 'Policies',        value: documents.filter(d => d.category === 'Policy').length,        Icon: ScrollText },
-          { label: 'Audit reports',   value: documents.filter(d => d.category === 'Audit').length,         Icon: ClipboardCheck },
-          { label: 'Certifications',  value: documents.filter(d => d.category === 'Certification').length, Icon: ShieldCheck },
+          { label: 'Total documents', value: visibleDocs.length,                                         Icon: FolderOpen },
+          { label: 'Policies',        value: visibleDocs.filter(d => d.category === 'Policy').length,        Icon: ScrollText },
+          { label: 'Audit reports',   value: visibleDocs.filter(d => d.category === 'Audit').length,         Icon: ClipboardCheck },
+          { label: 'Certifications',  value: visibleDocs.filter(d => d.category === 'Certification').length, Icon: ShieldCheck },
         ].map(s => (
           <div key={s.label} className="card">
             <div style={{ width: 36, height: 36, borderRadius: 9, background: N.accentBg, display: 'flex', alignItems: 'center', justifyContent: 'center', marginBottom: 8 }}>
@@ -449,10 +463,10 @@ export default function DocumentVault() {
         <div className="card" style={{ textAlign: 'center', padding: 48 }}>
           <FolderOpen size={40} color={N.accentBorder} strokeWidth={1.5} style={{ margin: '0 auto 16px' }} />
           <div style={{ fontSize: 15, fontWeight: 600, color: N.sub, marginBottom: 4 }}>
-            {documents.length === 0 ? 'No documents yet' : 'No matching documents'}
+            {visibleDocs.length === 0 ? 'No documents yet' : 'No matching documents'}
           </div>
           <div style={{ fontSize: 13, color: N.muted }}>
-            {documents.length > 0 ? 'Try a different search or category.' : isAdmin ? 'Click Upload document to add your first file.' : 'No documents have been uploaded yet.'}
+            {visibleDocs.length > 0 ? 'Try a different search or category.' : isAdmin ? 'Click Upload document to add your first file.' : 'No documents have been shared with you yet.'}
           </div>
         </div>
       ) : (
@@ -481,11 +495,12 @@ export default function DocumentVault() {
                           <FileText size={16} color={N.icon} strokeWidth={2} />
                         </div>
                         <div style={{ minWidth: 0 }}>
-                          <a href={doc.file_url} target="_blank" rel="noreferrer" style={{ fontWeight: 600, fontSize: 13, color: N.text, textDecoration: 'none' }}
+                          <button type="button" onClick={() => openFile(BUCKET, doc.file_url)}
+                            style={{ fontWeight: 600, fontSize: 13, color: N.text, background: 'none', border: 'none', padding: 0, cursor: 'pointer', textAlign: 'left', fontFamily: 'Inter, sans-serif' }}
                             onMouseOver={e => e.currentTarget.style.color = N.accent}
                             onMouseOut={e => e.currentTarget.style.color = N.text}>
                             {doc.name}
-                          </a>
+                          </button>
                           {doc.description && <div style={{ fontSize: 11, color: N.muted, marginTop: 2 }}>{doc.description}</div>}
                         </div>
                       </div>

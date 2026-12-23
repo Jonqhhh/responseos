@@ -1,12 +1,15 @@
-import { useState } from 'react'
+import { useState, useEffect } from 'react'
 import Modal from './Modal'
 import { supabase } from '../lib/supabase'
+import { uploadFile, removeFile } from '../lib/files'
+
+const BUCKET = 'certifications'
 
 export default function AddCertificationModal({ onClose, onSaved }) {
   const [loading, setLoading] = useState(false)
   const [uploading, setUploading] = useState(false)
   const [error, setError] = useState(null)
-  const [docUrl, setDocUrl] = useState(null)
+  const [docPath, setDocPath] = useState(null)   // private storage path, not a public link
   const [docName, setDocName] = useState(null)
   const [form, setForm] = useState({
     user_id: '',
@@ -18,7 +21,7 @@ export default function AddCertificationModal({ onClose, onSaved }) {
   })
   const [users, setUsers] = useState([])
 
-  useState(() => {
+  useEffect(() => {
     async function loadUsers() {
       const { data: { user: authUser } } = await supabase.auth.getUser()
       if (!authUser) return
@@ -42,19 +45,32 @@ export default function AddCertificationModal({ onClose, onSaved }) {
 
   async function handleFileUpload(e) {
     const file = e.target.files[0]
+    e.target.value = ''
     if (!file) return
     if (file.size > 10 * 1024 * 1024) { setError('File must be under 10MB.'); return }
     setUploading(true)
     setError(null)
-    const ext = file.name.split('.').pop()
-    const fileName = `${Date.now()}-${Math.random().toString(36).slice(2)}.${ext}`
-    const { error: uploadError } = await supabase.storage
-      .from('certifications').upload(fileName, file, { upsert: true })
-    if (uploadError) { setError(uploadError.message); setUploading(false); return }
-    const { data: { publicUrl } } = supabase.storage.from('certifications').getPublicUrl(fileName)
-    setDocUrl(publicUrl)
-    setDocName(file.name)
+    try {
+      if (docPath) await removeFile(BUCKET, docPath)   // replacing an earlier pick
+      const path = await uploadFile(BUCKET, file)       // goes into your company's private folder
+      setDocPath(path)
+      setDocName(file.name)
+    } catch (err) {
+      setError(err.message || 'Upload failed.')
+    }
     setUploading(false)
+  }
+
+  async function removeDoc() {
+    if (docPath) await removeFile(BUCKET, docPath)
+    setDocPath(null)
+    setDocName(null)
+  }
+
+  // Closing without saving cleans up any file that was already uploaded
+  async function handleCancel() {
+    if (docPath) await removeFile(BUCKET, docPath)
+    onClose()
   }
 
   async function handleSave() {
@@ -72,15 +88,17 @@ export default function AddCertificationModal({ onClose, onSaved }) {
 
     const { error } = await supabase.from('certifications').insert({
       ...form,
-      doc_url: docUrl,
+      issued_date: form.issued_date || null,
+      doc_url: docPath,
       is_demo: isDemo
     })
     if (error) { setError(error.message); setLoading(false); return }
 
     await supabase.from('audit_logs').insert({
+      actor_id: authUser.id,
       action: 'certification_added',
       table_name: 'certifications',
-      after_state: { cert: form.cert_name, user: form.user_id }
+      after_state: { cert: form.cert_name, user: form.user_id, has_document: !!docPath }
     })
 
     setLoading(false)
@@ -97,7 +115,7 @@ export default function AddCertificationModal({ onClose, onSaved }) {
   const labelStyle = { fontSize: 12, color: '#C4B5FD', marginBottom: 5, display: 'block', fontWeight: 600 }
 
   return (
-    <Modal title="Add certification" onClose={onClose}>
+    <Modal title="Add certification" onClose={handleCancel}>
       <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
 
         <div>
@@ -150,14 +168,14 @@ export default function AddCertificationModal({ onClose, onSaved }) {
             onMouseOver={e => e.currentTarget.style.borderColor = 'rgba(139,92,246,0.6)'}
             onMouseOut={e => e.currentTarget.style.borderColor = 'rgba(139,92,246,0.3)'}
           >
-            {docUrl ? (
+            {docPath ? (
               <div style={{ display: 'flex', alignItems: 'center', gap: 10, justifyContent: 'center' }}>
                 <div style={{ width: 32, height: 32, borderRadius: 6, background: 'rgba(139,92,246,0.15)', display: 'flex', alignItems: 'center', justifyContent: 'center', fontSize: 16 }}>📄</div>
                 <div>
                   <div style={{ fontSize: 13, fontWeight: 600, color: '#F0EEFF' }}>{docName}</div>
-                  <div style={{ fontSize: 11, color: '#34D399', fontWeight: 500 }}>✓ Uploaded successfully</div>
+                  <div style={{ fontSize: 11, color: '#34D399', fontWeight: 500 }}>✓ Uploaded securely</div>
                 </div>
-                <button onClick={() => { setDocUrl(null); setDocName(null) }}
+                <button type="button" onClick={removeDoc}
                   style={{ marginLeft: 8, padding: '3px 8px', borderRadius: 4, border: '1px solid rgba(248,113,113,0.3)', background: 'rgba(248,113,113,0.1)', color: '#F87171', fontSize: 11, cursor: 'pointer' }}>
                   Remove
                 </button>
@@ -190,8 +208,8 @@ export default function AddCertificationModal({ onClose, onSaved }) {
         )}
 
         <div style={{ display: 'flex', gap: 8, justifyContent: 'flex-end', marginTop: 4 }}>
-          <button className="btn btn-ghost" onClick={onClose}>Cancel</button>
-          <button className="btn btn-primary" onClick={handleSave}
+          <button type="button" className="btn btn-ghost" onClick={handleCancel}>Cancel</button>
+          <button type="button" className="btn btn-primary" onClick={handleSave}
             disabled={loading || uploading} style={{ opacity: loading || uploading ? 0.6 : 1 }}>
             {loading ? 'Saving...' : 'Add certification'}
           </button>

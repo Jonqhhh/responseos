@@ -2,6 +2,7 @@ import { useState, useRef, useEffect } from 'react'
 import { jsPDF } from 'jspdf'
 import { useData } from '../lib/useData'
 import { getCertifications, supabase } from '../lib/supabase'
+import { fileUrl, openFile, toPath } from '../lib/files'
 import { LoadingState, ErrorState } from '../components/States'
 import PageHeader from '../components/PageHeader'
 import AddCertificationModal from '../components/AddCertificationModal'
@@ -13,6 +14,7 @@ import {
 } from 'lucide-react'
 
 const UNASSIGNED = 'Unassigned'
+const BUCKET = 'certifications'
 
 function daysUntil(dateStr) {
   if (!dateStr) return null
@@ -125,21 +127,26 @@ function downloadCertPdf(c) {
   doc.save(`${safeName(c.users?.full_name || 'Unassigned')}_${safeName(c.cert_name)}.pdf`)
 }
 
+// Downloads the attached file using a temporary private link.
+// Returns true if it worked (or opened in a new tab), false if access was denied.
 async function downloadDocFile(c) {
+  const url = await fileUrl(BUCKET, c.doc_url)
+  if (!url) return false
   try {
-    const res = await fetch(c.doc_url)
+    const res = await fetch(url)
     if (!res.ok) throw new Error('fetch failed')
     const blob = await res.blob()
-    const url = URL.createObjectURL(blob)
+    const objUrl = URL.createObjectURL(blob)
     const a = document.createElement('a')
-    const fromUrl = decodeURIComponent(c.doc_url.split('?')[0].split('/').pop() || '')
-    a.href = url
-    a.download = fromUrl || `${safeName(c.cert_name)}`
+    const fromPath = (toPath(BUCKET, c.doc_url) || '').split('/').pop()
+    a.href = objUrl
+    a.download = fromPath || safeName(c.cert_name)
     document.body.appendChild(a); a.click(); a.remove()
-    setTimeout(() => URL.revokeObjectURL(url), 1000)
+    setTimeout(() => URL.revokeObjectURL(objUrl), 1000)
   } catch {
-    window.open(c.doc_url, '_blank', 'noopener,noreferrer')
+    window.open(url, '_blank', 'noopener,noreferrer')
   }
+  return true
 }
 
 /* ---------- Three-dot row menu ---------- */
@@ -380,9 +387,10 @@ function CertViewModal({ cert, onClose, onEdit, onAssign, onDownloadDoc, onDownl
           {cert.doc_url ? 'Certificate document on file' : 'No document uploaded'}
         </span>
         {cert.doc_url && (
-          <a href={cert.doc_url} target="_blank" rel="noopener noreferrer" style={{ display: 'inline-flex', alignItems: 'center', gap: 4, fontSize: 12, fontWeight: 600, color: '#7C3AED', textDecoration: 'none' }}>
+          <button type="button" onClick={() => openFile(BUCKET, cert.doc_url)}
+            style={{ display: 'inline-flex', alignItems: 'center', gap: 4, fontSize: 12, fontWeight: 600, color: '#7C3AED', background: 'none', border: 'none', padding: 0, cursor: 'pointer', fontFamily: 'Inter, sans-serif' }}>
             Open <ExternalLink size={12} />
-          </a>
+          </button>
         )}
       </div>
 
@@ -438,10 +446,15 @@ export default function Certifications() {
     setExpandedOwners(prev => ({ ...prev, [name]: !prev[name] }))
   }
 
+  async function downloadDocWithToast(c) {
+    const ok = await downloadDocFile(c)
+    if (ok) showToast('Document downloaded.')
+    else showToast("Couldn't open this file. You may not have access to it.", 'error')
+  }
+
   async function handleDownload(c) {
     if (c.doc_url) {
-      await downloadDocFile(c)
-      showToast('Document downloaded.')
+      await downloadDocWithToast(c)
     } else {
       downloadCertPdf(c)
       showToast('No document on file — downloaded PDF record instead.')
@@ -510,7 +523,7 @@ export default function Certifications() {
           onClose={() => setViewing(null)}
           onEdit={() => { const c = viewing; setViewing(null); setEditing(c) }}
           onAssign={() => { const c = viewing; setViewing(null); setAssigning(c) }}
-          onDownloadDoc={async () => { await downloadDocFile(viewing); showToast('Document downloaded.') }}
+          onDownloadDoc={() => downloadDocWithToast(viewing)}
           onDownloadPdf={() => { downloadCertPdf(viewing); showToast('PDF record downloaded.') }}
         />
       )}
